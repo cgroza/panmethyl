@@ -1,4 +1,5 @@
 import gzip
+import random
 from pathlib import Path
 import subprocess
 import sys
@@ -18,7 +19,8 @@ class CompareCpgTracksTests(unittest.TestCase):
         right_file.write_bytes(gzip.compress(data[:20]) + gzip.compress(data[20:]))
         return subprocess.run(
             [sys.executable, str(SCRIPT), str(left_file), str(right_file),
-             "--out", str(directory / "comparison"), "--temp-dir", str(directory)],
+             "--out", str(directory / "comparison"), "--temp-dir", str(directory),
+             "--threads", "2", "--sort-memory", "32K"],
             text=True, capture_output=True,
         )
 
@@ -99,6 +101,68 @@ class CompareCpgTracksTests(unittest.TestCase):
             )
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("Error:", result.stderr)
+            self.assertFalse((directory / "comparison").exists())
+
+    def test_external_merge_matches_set_join_with_spilled_unsorted_inputs(self):
+        rng = random.Random(12)
+        left = {
+            ("common", i * 2, i * 2 + 2, f"left{i}")
+            for i in range(5000) if i % 3
+        }
+        right = {
+            ("common", i * 2, i * 2 + 2, f"right{i}")
+            for i in range(5000) if i % 5
+        }
+        left.update({("common", 20, 22, "alternate"), ("left-path", 0, 2, "l")})
+        right.update({("common", 20, 22, "alternate"), ("right-path", 0, 2, "r")})
+
+        def shuffled(rows):
+            rows = list(rows) * 2
+            rng.shuffle(rows)
+            return "".join("\t".join(map(str, row)) + "\n" for row in rows)
+
+        with tempfile.TemporaryDirectory() as work:
+            directory = Path(work)
+            result = self.run_comparison(shuffled(left), shuffled(right), directory)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            output = directory / "comparison"
+            right_by_coord = {}
+            for path, start, end, motif in right:
+                right_by_coord.setdefault((path, start, end), set()).add(motif)
+            expected_shared = sorted(
+                (path, start, end, motif, other)
+                for path, start, end, motif in left
+                for other in right_by_coord.get((path, start, end), [])
+            )
+            expected_text = "path\tstart\tend\tleft_cpg\tright_cpg\n" + "".join(
+                "\t".join(map(str, row)) + "\n" for row in expected_shared
+            )
+            self.assertEqual((output / "shared.tsv").read_text(), expected_text)
+            for label, rows, others in [("left", left, right), ("right", right, left)]:
+                other_coordinates = {row[:3] for row in others}
+                for category in ["only", "uncompared"]:
+                    expected = sorted(
+                        row for row in rows
+                        if (row[0] == "common" and row[:3] not in other_coordinates
+                            if category == "only" else row[0] != "common")
+                    )
+                    self.assertEqual(
+                        (output / f"{label}_{category}.bed").read_text(),
+                        "".join("\t".join(map(str, row)) + "\n" for row in expected),
+                    )
+
+    def test_sort_failure_is_reported_without_publishing(self):
+        with tempfile.TemporaryDirectory() as work:
+            directory = Path(work)
+            graph = directory / "track.bed"
+            graph.write_text("p\t1\t3\ta\n")
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), str(graph), str(graph),
+                 "--out", str(directory / "comparison"), "--sort-memory", "invalid"],
+                text=True, capture_output=True, timeout=30,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("GNU sort failed", result.stderr)
             self.assertFalse((directory / "comparison").exists())
 
 
