@@ -1,6 +1,9 @@
 import gzip
+import os
 import random
 from pathlib import Path
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -11,7 +14,7 @@ SCRIPT = Path(__file__).resolve().parents[1] / "module/resources/usr/bin/compare
 
 
 class CompareCpgTracksTests(unittest.TestCase):
-    def run_comparison(self, left, right, directory):
+    def run_comparison(self, left, right, directory, env=None):
         left_file = directory / "left.bed"
         left_file.write_text(left)
         right_file = directory / "right.bed.gz"
@@ -21,7 +24,7 @@ class CompareCpgTracksTests(unittest.TestCase):
             [sys.executable, str(SCRIPT), str(left_file), str(right_file),
              "--out", str(directory / "comparison"), "--temp-dir", str(directory),
              "--threads", "2", "--sort-memory", "32K"],
-            text=True, capture_output=True,
+            text=True, capture_output=True, env=env,
         )
 
     def test_coordinates_ignore_ids_and_preserve_ambiguous_crosswalks(self):
@@ -123,8 +126,25 @@ class CompareCpgTracksTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as work:
             directory = Path(work)
-            result = self.run_comparison(shuffled(left), shuffled(right), directory)
+            tools = directory / "tools"
+            tools.mkdir()
+            compressor = tools / "gzip"
+            log = directory / "compression.log"
+            compressor.write_text(
+                "#!/bin/sh\n"
+                f"printf '%s\\n' \"$*\" >> {shlex.quote(str(log))}\n"
+                f"exec {shlex.quote(shutil.which('gzip'))} \"$@\"\n"
+            )
+            compressor.chmod(0o755)
+            result = self.run_comparison(
+                shuffled(left), shuffled(right), directory,
+                env={**os.environ, "PATH": str(tools) + os.pathsep + os.environ["PATH"]},
+            )
             self.assertEqual(result.returncode, 0, result.stderr)
+            calls = log.read_text().splitlines()
+            self.assertIn("", calls)
+            self.assertIn("-d", calls)
+            self.assertEqual(calls.count("-1 -c"), 2)
             output = directory / "comparison"
             right_by_coord = {}
             for path, start, end, motif in right:
@@ -163,6 +183,26 @@ class CompareCpgTracksTests(unittest.TestCase):
             )
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("GNU sort failed", result.stderr)
+            self.assertFalse((directory / "comparison").exists())
+
+    def test_sorted_track_compression_failure_is_not_published(self):
+        with tempfile.TemporaryDirectory() as work:
+            directory = Path(work)
+            tools = directory / "tools"
+            tools.mkdir()
+            compressor = tools / "gzip"
+            compressor.write_text(
+                "#!/bin/sh\n"
+                'if [ "$1" = "-1" ]; then echo "compression failed" >&2; exit 1; fi\n'
+                f"exec {shlex.quote(shutil.which('gzip'))} \"$@\"\n"
+            )
+            compressor.chmod(0o755)
+            result = self.run_comparison(
+                "p\t1\t3\ta\n", "p\t1\t3\tb\n", directory,
+                env={**os.environ, "PATH": str(tools) + os.pathsep + os.environ["PATH"]},
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("compression failed", result.stderr)
             self.assertFalse((directory / "comparison").exists())
 
 

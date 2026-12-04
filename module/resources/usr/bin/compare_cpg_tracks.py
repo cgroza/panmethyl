@@ -30,13 +30,17 @@ def sort_track(filename, destination, sorter, threads, memory, scratch):
     command = [
         sorter, "--parallel", str(threads), "--buffer-size", memory,
         "--temporary-directory", str(scratch), "--unique",
+        "--compress-program", "gzip",
         "--field-separator", "\t", "-k1,1", "-k2,2n", "-k3,3n", "-k4,4",
     ]
-    with open(destination, "wb") as out, tempfile.TemporaryFile() as errors:
+    with open(destination, "wb") as out, tempfile.TemporaryFile() as errors, subprocess.Popen(
+        ["gzip", "-1", "-c"], stdin=subprocess.PIPE, stdout=out, stderr=errors,
+    ) as compressor:
         with subprocess.Popen(
-            command, stdin=subprocess.PIPE, stdout=out, stderr=errors,
+            command, stdin=subprocess.PIPE, stdout=compressor.stdin, stderr=errors,
             env={**os.environ, "LC_ALL": "C"},
         ) as process:
+            compressor.stdin.close()
             try:
                 with open(filename, "rb") as raw:
                     stream = (
@@ -70,9 +74,13 @@ def sort_track(filename, destination, sorter, threads, memory, scratch):
                             )
                 process.stdin.close()
                 status = process.wait()
-                if status:
+                compression_status = compressor.wait()
+                if status or compression_status:
                     errors.seek(0)
-                    raise ValueError(f"GNU sort failed: {errors.read().decode(errors='replace')}")
+                    raise ValueError(
+                        f"GNU sort failed or gzip compression failed: "
+                        f"{errors.read().decode(errors='replace')}"
+                    )
             except BaseException as error:
                 try:
                     process.stdin.close()
@@ -81,6 +89,9 @@ def sort_track(filename, destination, sorter, threads, memory, scratch):
                 if process.poll() is None:
                     process.terminate()
                 process.wait()
+                if compressor.poll() is None:
+                    compressor.terminate()
+                compressor.wait()
                 if isinstance(error, BrokenPipeError):
                     errors.seek(0)
                     raise ValueError(
@@ -107,7 +118,7 @@ def compare(left, right, output, temp_dir=None, threads=4, sort_memory="1G"):
     sorter = find_sort()
     with tempfile.TemporaryDirectory(dir=temp_dir, prefix="compare-cpg-") as work:
         work = Path(work)
-        sorted_tracks = [work / "left.bed", work / "right.bed"]
+        sorted_tracks = [work / "left.bed.gz", work / "right.bed.gz"]
         with ThreadPoolExecutor(max_workers=2) as pool:
             jobs = [
                 pool.submit(
@@ -136,7 +147,7 @@ def compare(left, right, output, temp_dir=None, threads=4, sort_memory="1G"):
                     counts[name] = 0
                 files["shared.tsv"].write("path\tstart\tend\tleft_cpg\tright_cpg\n")
                 inputs = [
-                    coordinate_groups(stack.enter_context(open(path, encoding="utf-8")))
+                    coordinate_groups(stack.enter_context(gzip.open(path, "rt", encoding="utf-8")))
                     for path in sorted_tracks
                 ]
                 current = [next(track, None) for track in inputs]
