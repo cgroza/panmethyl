@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+from array import array
 from contextlib import ExitStack
 import gzip
 import os
@@ -9,6 +10,51 @@ import sys
 import tempfile
 
 from compare_cpg_tracks import find_sort
+
+
+def count_shared_groups(filename):
+    identifiers = [{}, {}]
+    parents = array("Q")
+    ranks = bytearray()
+    groups = 0
+
+    def root(node):
+        while parents[node] != node:
+            parents[node] = parents[parents[node]]
+            node = parents[node]
+        return node
+
+    with open(filename, "rb") as raw, ExitStack() as stack:
+        stream = raw
+        if raw.peek(2).startswith(b"\x1f\x8b"):
+            stream = stack.enter_context(gzip.GzipFile(fileobj=raw))
+        if next(stream, b"") != b"path\tstart\tend\tleft_cpg\tright_cpg\n":
+            raise ValueError(f"{filename}: invalid shared TSV header")
+        for number, line in enumerate(stream, 2):
+            if not line.endswith(b"\n"):
+                raise ValueError(f"{filename}:{number}: incomplete row")
+            fields = line.rstrip(b"\r\n").split(b"\t")
+            if len(fields) != 5 or not fields[3] or not fields[4]:
+                raise ValueError(f"{filename}:{number}: invalid comparison row")
+            nodes = []
+            for index, identifier in zip(identifiers, fields[3:]):
+                node = index.get(identifier)
+                if node is None:
+                    node = len(parents)
+                    index[identifier] = node
+                    parents.append(node)
+                    ranks.append(0)
+                    groups += 1
+                nodes.append(root(node))
+            left, right = nodes
+            if left != right:
+                if ranks[left] < ranks[right]:
+                    left, right = right, left
+                parents[right] = left
+                if ranks[left] == ranks[right]:
+                    ranks[left] += 1
+                groups -= 1
+    return groups, [len(index) for index in identifiers]
 
 
 def sort_column(source, column, destination, sorter, temp_dir, threads, memory):
@@ -147,7 +193,7 @@ def main():
     )
     parser.add_argument("directory", type=Path, help="Comparison directory containing shared.tsv and left/right_only.bed (optionally .gz)")
     parser.add_argument("--use-existing-ids", action="store_true",
-                        help="Skip generation and use existing sorted .ids[.gz] lists")
+                        help="Use existing sorted .ids[.gz] lists; shared.tsv[.gz] is still required")
     parser.add_argument("--temp-dir", type=Path, default=Path(tempfile.gettempdir()),
                         help="Scratch directory for external sort")
     parser.add_argument("--threads", type=int, default=8, help="GNU sort threads (default: 8)")
@@ -155,15 +201,16 @@ def main():
     parser.add_argument("--left-label", default="GRCh38-based")
     parser.add_argument("--right-label", default="CHM13-based")
     parser.add_argument("--out", type=Path, default=Path("cpg_comparison.png"),
-                        help="Plot filename (.png, .pdf, or .svg); also writes .counts.tsv")
+                        help="Plot filename (.png, .pdf, or .svg); also writes .counts.tsv and .plot_counts.tsv")
     args = parser.parse_args()
     if args.threads < 1:
         parser.error("--threads must be positive")
     counts_file = args.out.with_suffix(".counts.tsv")
+    plot_counts_file = args.out.with_suffix(".plot_counts.tsv")
     try:
         if args.out.suffix.lower() not in {".png", ".pdf", ".svg"}:
             raise ValueError("--out must end in .png, .pdf, or .svg")
-        if args.out.exists() or counts_file.exists():
+        if any(path.exists() for path in [args.out, counts_file, plot_counts_file]):
             raise ValueError("Plot or counts output already exists")
         import matplotlib
         matplotlib.use("Agg")
@@ -179,28 +226,26 @@ def main():
             )
             for side in ["left", "right"]
         ]
+        shared_groups, shared_id_counts = count_shared_groups(find_ids(args.directory, "shared.tsv"))
+        if shared_id_counts != [row[0] for row in counts]:
+            raise ValueError("Shared ID counts disagree with shared.tsv; regenerate stale ID lists")
         labels = [args.left_label, args.right_label]
-        shared = [row[0] for row in counts]
-        unmatched = [row[1] for row in counts]
+        bar_labels = ["Shared", f"{args.right_label}\nonly", f"{args.left_label}\nonly"]
+        values = [shared_groups, counts[1][1], counts[0][1]]
         fig, ax = plt.subplots(figsize=(8, 6))
-        shared_bars = ax.bar(labels, shared, label="Shared", color="#4477AA", width=0.55)
-        unmatched_bars = ax.bar(
-            labels, unmatched, bottom=shared, label="Unmatched (candidate unique)",
-            color="#EE7733", width=0.55,
+        bars = ax.bar(
+            bar_labels, values, color=["#4477AA", "#EE7733", "#228833"], width=0.55,
         )
-        for bars, values in [(shared_bars, shared), (unmatched_bars, unmatched)]:
-            ax.bar_label(bars, labels=[f"{value:,}" if value else "" for value in values],
-                         label_type="center", fontsize=9)
-        ax.set_ylabel("Unique graph CpG IDs")
+        ax.bar_label(bars, labels=[f"{value:,}" for value in values], padding=3, fontsize=9)
+        ax.set_ylabel("CpG count (shared groups / graph-specific IDs)")
         ax.yaxis.set_major_formatter(FuncFormatter(lambda value, _: f"{value / 1e6:g}M"))
         ax.set_title("CpG correspondence between pangenomes")
-        ax.legend(loc="upper center", bbox_to_anchor=(0.5, 1.0), frameon=False)
         ax.margins(y=0.2)
         fig.text(
             0.5, 0.02,
-            "Shared: at least one matching path occurrence. Unmatched: no match on compared paths.\n"
-            "Not proof of graph-wide absence; uncompared-only and unexported IDs are excluded.\n"
-            "Shared ID counts can differ between graphs due to split/merge correspondences.",
+            "Shared: connected groups of IDs linked by matching path occurrences.\n"
+            "Graph-only: IDs with no match on compared paths (candidate unique).\n"
+            "Not proof of graph-wide absence; uncompared-only and unexported IDs are excluded.",
             ha="center", fontsize=8,
         )
         fig.tight_layout(rect=(0, 0.12, 1, 1))
@@ -210,7 +255,15 @@ def main():
             out.write("side\tgraph\tshared_cpg_ids\tunmatched_cpg_ids\n")
             for side, label, row in zip(["left", "right"], labels, counts):
                 out.write(f"{side}\t{label}\t{row[0]}\t{row[1]}\n")
-        print(f"Wrote {args.out} and {counts_file}")
+        with plot_counts_file.open("w") as out:
+            out.write("category\tlabel\tcount\tunit\n")
+            for category, label, value, unit in zip(
+                ["shared", "right_only", "left_only"],
+                ["Shared", args.right_label, args.left_label], values,
+                ["connected_groups", "graph_cpg_ids", "graph_cpg_ids"],
+            ):
+                out.write(f"{category}\t{label}\t{value}\t{unit}\n")
+        print(f"Wrote {args.out}, {counts_file}, and {plot_counts_file}")
     except ImportError:
         parser.exit(1, "Error: matplotlib is required; install with python3 -m pip install matplotlib\n")
     except (ValueError, OSError, EOFError) as error:

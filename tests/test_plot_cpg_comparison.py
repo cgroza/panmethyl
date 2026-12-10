@@ -46,6 +46,11 @@ class PlotCpgComparisonTests(unittest.TestCase):
             ]:
                 with gzip.open(work / f"{name}.ids.gz", "wt") as out:
                     out.write(data)
+            with gzip.open(work / "shared.tsv.gz", "wt") as out:
+                out.write(
+                    "path\tstart\tend\tleft_cpg\tright_cpg\n"
+                    "p\t1\t3\ta\tx\np\t3\t5\tb\tx\n"
+                )
             output = work / "comparison.svg"
             result = subprocess.run(
                 [sys.executable, str(SCRIPT), str(work), "--use-existing-ids",
@@ -54,11 +59,44 @@ class PlotCpgComparisonTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("<svg", output.read_text())
-            self.assertIn("Unmatched (candidate unique)", output.read_text())
+            self.assertIn("CHM13-based", output.read_text())
             self.assertEqual(output.with_suffix(".counts.tsv").read_text(),
                              "side\tgraph\tshared_cpg_ids\tunmatched_cpg_ids\n"
                              "left\tGRCh38-based\t2\t1\n"
                              "right\tCHM13-based\t1\t0\n")
+            self.assertEqual(
+                output.with_suffix(".plot_counts.tsv").read_text(),
+                "category\tlabel\tcount\tunit\n"
+                "shared\tShared\t1\tconnected_groups\n"
+                "right_only\tCHM13-based\t0\tgraph_cpg_ids\n"
+                "left_only\tGRCh38-based\t1\tgraph_cpg_ids\n",
+            )
+
+    def test_shared_groups_handle_transitive_links_duplicates_and_graph_namespaces(self):
+        with tempfile.TemporaryDirectory() as work:
+            filename = Path(work) / "shared.tsv.gz"
+            with gzip.open(filename, "wt") as out:
+                out.write(
+                    "path\tstart\tend\tleft_cpg\tright_cpg\n"
+                    "p\t1\t3\ta\tx\n"
+                    "p\t2\t4\tb\ty\n"
+                    "p\t3\t5\ta\ty\n"
+                    "p\t4\t6\ta\tx\n"
+                    "p\t5\t7\tx\tb\n"
+                )
+            # a,b (left) and x,y (right) form one component.
+            # x (left) and b (right) form a separate component.
+            self.assertEqual(plot.count_shared_groups(filename), (2, [3, 3]))
+            with gzip.open(filename, "wt") as out:
+                out.write("path\tstart\tend\tleft_cpg\tright_cpg\n")
+            self.assertEqual(plot.count_shared_groups(filename), (0, [0, 0]))
+
+    def test_shared_groups_reject_incomplete_rows(self):
+        with tempfile.TemporaryDirectory() as work:
+            filename = Path(work) / "shared.tsv"
+            filename.write_text("path\tstart\tend\tleft_cpg\tright_cpg\np\t1\t3\ta\tb")
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                plot.count_shared_groups(filename)
 
     def test_generate_ids_sorts_deduplicates_and_subtracts_shared(self):
         with tempfile.TemporaryDirectory() as work:
