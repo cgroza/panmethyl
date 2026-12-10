@@ -21,17 +21,16 @@ class PlotCpgComparisonTests(unittest.TestCase):
             work = Path(work)
             shared = work / "shared.ids"
             unmatched = work / "unmatched.ids.gz"
-            shared.write_text("a\na\nc\n")
+            shared.write_text("c\na\nc\n")
             with gzip.open(unmatched, "wt") as out:
-                out.write("b\nb\nd\n")
+                out.write("d\nb\nd\n")
             self.assertEqual(plot.count_graph(shared, unmatched), [2, 2])
             with gzip.open(unmatched, "wt") as out:
                 out.write("c\n")
             with self.assertRaisesRegex(ValueError, "both shared and unmatched"):
                 plot.count_graph(shared, unmatched)
             shared.write_text("c\na\n")
-            with self.assertRaisesRegex(ValueError, "sorted"):
-                list(plot.read_ids(shared))
+            self.assertEqual(list(plot.read_ids(shared)), [b"c", b"a"])
             shared.write_text("a")
             with self.assertRaisesRegex(ValueError, "incomplete"):
                 list(plot.read_ids(shared))
@@ -98,7 +97,7 @@ class PlotCpgComparisonTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "incomplete"):
                 plot.count_shared_groups(filename)
 
-    def test_generate_ids_sorts_deduplicates_and_subtracts_shared(self):
+    def test_generate_ids_hash_deduplicates_and_subtracts_shared(self):
         with tempfile.TemporaryDirectory() as work:
             work = Path(work)
             with gzip.open(work / "shared.tsv.gz", "wt") as out:
@@ -111,14 +110,20 @@ class PlotCpgComparisonTests(unittest.TestCase):
             )
             with gzip.open(work / "right_only.bed.gz", "wt") as out:
                 out.write("p\t1\t3\ty\np\t2\t4\tw\np\t3\t5\tw\n")
-            plot.generate_ids(work, work, threads=2, sort_memory="32K")
+            with patch.object(plot, "shared_components", wraps=plot.shared_components) as shared_scan:
+                groups, counts = plot.generate_ids(work)
+                shared_scan.assert_called_once()
+            self.assertEqual(groups, 1)
+            self.assertEqual(counts, [[2, 2], [2, 1]])
             for name, expected in [
                 ("left_shared", "a\nb\n"), ("right_shared", "x\ny\n"),
                 ("left_unmatched", "c\nz\n"), ("right_unmatched", "w\n"),
             ]:
-                self.assertEqual((work / f"{name}.ids").read_text(), expected)
+                lines = (work / f"{name}.ids").read_text().splitlines()
+                self.assertEqual(set(lines), set(expected.splitlines()))
+                self.assertEqual(len(lines), len(set(lines)))
             with self.assertRaisesRegex(ValueError, "already exist"):
-                plot.generate_ids(work, work)
+                plot.generate_ids(work)
 
     @unittest.skipUnless(importlib.util.find_spec("matplotlib"), "matplotlib is not installed")
     def test_comparison_outputs_to_plot_in_one_command(self):
@@ -146,7 +151,19 @@ class PlotCpgComparisonTests(unittest.TestCase):
             for side in ["left", "right"]:
                 (work / f"{side}_only.bed").write_text("")
             with self.assertRaisesRegex(ValueError, "header"):
-                plot.generate_ids(work, work, sort_memory="32K")
+                plot.generate_ids(work)
+            self.assertEqual(list(work.glob("*.ids")), [])
+
+    def test_incomplete_bed_does_not_publish_partial_id_lists(self):
+        with tempfile.TemporaryDirectory() as work:
+            work = Path(work)
+            (work / "shared.tsv").write_text(
+                "path\tstart\tend\tleft_cpg\tright_cpg\np\t1\t3\ta\tb\n"
+            )
+            (work / "left_only.bed").write_text("p\t3\t5\tc\n")
+            (work / "right_only.bed").write_text("p\t3\t5\td")
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                plot.generate_ids(work)
             self.assertEqual(list(work.glob("*.ids")), [])
 
 
