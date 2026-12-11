@@ -66,12 +66,12 @@ class PlotCpgComparisonTests(unittest.TestCase):
             self.assertEqual(
                 output.with_suffix(".plot_counts.tsv").read_text(),
                 "category\tlabel\tcount\tunit\n"
-                "shared\tShared\t1\tconnected_groups\n"
+                "shared\tShared (CHM13-based IDs)\t1\tgraph_cpg_ids\n"
                 "right_only\tCHM13-based\t0\tgraph_cpg_ids\n"
                 "left_only\tGRCh38-based\t1\tgraph_cpg_ids\n",
             )
 
-    def test_shared_groups_handle_transitive_links_duplicates_and_graph_namespaces(self):
+    def test_shared_ids_are_not_collapsed_into_connected_groups(self):
         with tempfile.TemporaryDirectory() as work:
             filename = Path(work) / "shared.tsv.gz"
             with gzip.open(filename, "wt") as out:
@@ -83,19 +83,19 @@ class PlotCpgComparisonTests(unittest.TestCase):
                     "p\t4\t6\ta\tx\n"
                     "p\t5\t7\tx\tb\n"
                 )
-            # a,b (left) and x,y (right) form one component.
-            # x (left) and b (right) form a separate component.
-            self.assertEqual(plot.count_shared_groups(filename), (2, [3, 3]))
+            self.assertEqual(plot.shared_identifiers(filename), [
+                {b"a", b"b", b"x"}, {b"x", b"y", b"b"},
+            ])
             with gzip.open(filename, "wt") as out:
                 out.write("path\tstart\tend\tleft_cpg\tright_cpg\n")
-            self.assertEqual(plot.count_shared_groups(filename), (0, [0, 0]))
+            self.assertEqual(plot.shared_identifiers(filename), [set(), set()])
 
-    def test_shared_groups_reject_incomplete_rows(self):
+    def test_shared_ids_reject_incomplete_rows(self):
         with tempfile.TemporaryDirectory() as work:
             filename = Path(work) / "shared.tsv"
             filename.write_text("path\tstart\tend\tleft_cpg\tright_cpg\np\t1\t3\ta\tb")
             with self.assertRaisesRegex(ValueError, "incomplete"):
-                plot.count_shared_groups(filename)
+                plot.shared_identifiers(filename)
 
     def test_generate_ids_hash_deduplicates_and_subtracts_shared(self):
         with tempfile.TemporaryDirectory() as work:
@@ -110,10 +110,9 @@ class PlotCpgComparisonTests(unittest.TestCase):
             )
             with gzip.open(work / "right_only.bed.gz", "wt") as out:
                 out.write("p\t1\t3\ty\np\t2\t4\tw\np\t3\t5\tw\n")
-            with patch.object(plot, "shared_components", wraps=plot.shared_components) as shared_scan:
-                groups, counts = plot.generate_ids(work)
+            with patch.object(plot, "shared_identifiers", wraps=plot.shared_identifiers) as shared_scan:
+                counts = plot.generate_ids(work)
                 shared_scan.assert_called_once()
-            self.assertEqual(groups, 1)
             self.assertEqual(counts, [[2, 2], [2, 1]])
             for name, expected in [
                 ("left_shared", "a\nb\n"), ("right_shared", "x\ny\n"),
@@ -165,6 +164,43 @@ class PlotCpgComparisonTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "incomplete"):
                 plot.generate_ids(work)
             self.assertEqual(list(work.glob("*.ids")), [])
+
+    @unittest.skipUnless(importlib.util.find_spec("matplotlib"), "matplotlib is not installed")
+    def test_plot_from_reported_counts_uses_chm13_shared_ids(self):
+        with tempfile.TemporaryDirectory() as work:
+            work = Path(work)
+            counts = work / "original.counts.tsv"
+            counts.write_text(
+                "side\tgraph\tshared_cpg_ids\tunmatched_cpg_ids\n"
+                "left\tGRCh38-based\t38663554\t1815744\n"
+                "right\tCHM13-based\t38645663\t9037670\n"
+            )
+            output = work / "comparison.pdf"
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "--counts-table", str(counts),
+                 "--out", str(output)], capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(output.read_bytes().startswith(b"%PDF"))
+            self.assertEqual(output.with_suffix(".counts.tsv").read_text(), counts.read_text())
+            self.assertEqual(
+                output.with_suffix(".plot_counts.tsv").read_text(),
+                "category\tlabel\tcount\tunit\n"
+                "shared\tShared (CHM13-based IDs)\t38645663\tgraph_cpg_ids\n"
+                "right_only\tCHM13-based\t9037670\tgraph_cpg_ids\n"
+                "left_only\tGRCh38-based\t1815744\tgraph_cpg_ids\n",
+            )
+
+    def test_counts_table_rejects_missing_graph_and_negative_counts(self):
+        with tempfile.TemporaryDirectory() as work:
+            counts = Path(work) / "counts.tsv"
+            for rows in [
+                "left\tGRCh38-based\t1\t0\n",
+                "left\tGRCh38-based\t1\t0\nright\tCHM13-based\t-1\t0\n",
+            ]:
+                counts.write_text("side\tgraph\tshared_cpg_ids\tunmatched_cpg_ids\n" + rows)
+                with self.assertRaises(ValueError):
+                    plot.load_counts(counts)
 
 
 if __name__ == "__main__":

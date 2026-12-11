@@ -1,24 +1,14 @@
 #!/usr/bin/env python3
 import argparse
-from array import array
+import csv
 from contextlib import ExitStack
 import gzip
 from pathlib import Path
 import sys
 import tempfile
 
-def shared_components(filename):
-    identifiers = [{}, {}]
-    parents = array("Q")
-    ranks = bytearray()
-    groups = 0
-
-    def root(node):
-        while parents[node] != node:
-            parents[node] = parents[parents[node]]
-            node = parents[node]
-        return node
-
+def shared_identifiers(filename):
+    identifiers = [set(), set()]
     with open(filename, "rb") as raw, ExitStack() as stack:
         stream = raw
         if raw.peek(2).startswith(b"\x1f\x8b"):
@@ -31,30 +21,9 @@ def shared_components(filename):
             fields = line.rstrip(b"\r\n").split(b"\t")
             if len(fields) != 5 or not fields[3] or not fields[4]:
                 raise ValueError(f"{filename}:{number}: invalid comparison row")
-            nodes = []
             for index, identifier in zip(identifiers, fields[3:]):
-                node = index.get(identifier)
-                if node is None:
-                    node = len(parents)
-                    index[identifier] = node
-                    parents.append(node)
-                    ranks.append(0)
-                    groups += 1
-                nodes.append(root(node))
-            left, right = nodes
-            if left != right:
-                if ranks[left] < ranks[right]:
-                    left, right = right, left
-                parents[right] = left
-                if ranks[left] == ranks[right]:
-                    ranks[left] += 1
-                groups -= 1
-    return groups, identifiers
-
-
-def count_shared_groups(filename):
-    groups, identifiers = shared_components(filename)
-    return groups, [len(index) for index in identifiers]
+                index.add(identifier)
+    return identifiers
 
 
 def unmatched_ids(filename, shared):
@@ -82,7 +51,7 @@ def generate_ids(directory):
             raise ValueError("ID lists already exist; use --use-existing-ids or remove stale lists")
     shared = find_ids(directory, "shared.tsv")
     only = [find_ids(directory, f"{side}_only.bed") for side in ["left", "right"]]
-    groups, shared_ids = shared_components(shared)
+    shared_ids = shared_identifiers(shared)
     counts = []
     with tempfile.TemporaryDirectory(dir=directory, prefix=".cpg-ids-") as stage:
         stage = Path(stage)
@@ -97,7 +66,7 @@ def generate_ids(directory):
             index.clear()
         for name in names:
             (stage / name).rename(directory / name)
-    return groups, counts
+    return counts
 
 
 def read_ids(filename):
@@ -138,13 +107,38 @@ def find_ids(directory, name):
     raise ValueError(f"Missing {plain} or {compressed}")
 
 
+def load_counts(filename):
+    rows = {}
+    with filename.open(newline="") as stream:
+        reader = csv.DictReader(stream, delimiter="\t")
+        if reader.fieldnames != ["side", "graph", "shared_cpg_ids", "unmatched_cpg_ids"]:
+            raise ValueError(f"{filename}: invalid counts TSV header")
+        for row in reader:
+            side = row["side"]
+            if side not in {"left", "right"} or side in rows:
+                raise ValueError(f"{filename}: expected one left and one right row")
+            try:
+                counts = [int(row["shared_cpg_ids"]), int(row["unmatched_cpg_ids"])]
+            except (TypeError, ValueError) as error:
+                raise ValueError(f"{filename}: invalid CpG counts") from error
+            if min(counts) < 0 or not row["graph"]:
+                raise ValueError(f"{filename}: invalid CpG counts or graph label")
+            rows[side] = (row["graph"], counts)
+    if set(rows) != {"left", "right"}:
+        raise ValueError(f"{filename}: expected one left and one right row")
+    return [rows[side][0] for side in ["left", "right"]], [
+        rows[side][1] for side in ["left", "right"]
+    ]
+
+
 def main():
     parser = argparse.ArgumentParser(
-        description="Deduplicate CpG IDs in memory using hash tables and plot shared groups and graph-only counts.",
+        description="Plot shared IDs from the right graph and unmatched IDs from each graph.",
     )
-    parser.add_argument("directory", type=Path, help="Comparison directory containing shared.tsv and left/right_only.bed (optionally .gz)")
+    parser.add_argument("directory", type=Path, nargs="?", help="Comparison directory containing shared.tsv and left/right_only.bed (optionally .gz)")
+    parser.add_argument("--counts-table", type=Path, help="Plot an existing .counts.tsv without reading occurrence or ID files")
     parser.add_argument("--use-existing-ids", action="store_true",
-                        help="Use existing .ids[.gz] lists (any order); shared.tsv[.gz] is still required")
+                        help="Use existing .ids[.gz] lists (any order)")
     parser.add_argument("--temp-dir", type=Path, help="Deprecated; unused by hash-based deduplication")
     parser.add_argument("--threads", type=int, help="Deprecated; unused by hash-based deduplication")
     parser.add_argument("--sort-memory", help="Deprecated; unused by hash-based deduplication")
@@ -153,6 +147,10 @@ def main():
     parser.add_argument("--out", type=Path, default=Path("cpg_comparison.png"),
                         help="Plot filename (.png, .pdf, or .svg); also writes .counts.tsv and .plot_counts.tsv")
     args = parser.parse_args()
+    if (args.directory is None) == (args.counts_table is None):
+        parser.error("Provide either a comparison directory or --counts-table")
+    if args.counts_table and args.use_existing_ids:
+        parser.error("--use-existing-ids requires a comparison directory")
     if any(value is not None for value in [args.temp_dir, args.threads, args.sort_memory]):
         print("Warning: --temp-dir, --threads and --sort-memory are unused; "
               "deduplication now uses in-memory hash tables.", file=sys.stderr)
@@ -168,8 +166,11 @@ def main():
         import matplotlib.pyplot as plt
         from matplotlib.ticker import FuncFormatter
 
-        if not args.use_existing_ids:
-            shared_groups, counts = generate_ids(args.directory)
+        labels = [args.left_label, args.right_label]
+        if args.counts_table:
+            labels, counts = load_counts(args.counts_table)
+        elif not args.use_existing_ids:
+            counts = generate_ids(args.directory)
         else:
             counts = [
                 count_graph(
@@ -178,29 +179,18 @@ def main():
                 )
                 for side in ["left", "right"]
             ]
-            shared_groups, shared_id_counts = count_shared_groups(find_ids(args.directory, "shared.tsv"))
-            if shared_id_counts != [row[0] for row in counts]:
-                raise ValueError("Shared ID counts disagree with shared.tsv; regenerate stale ID lists")
-        labels = [args.left_label, args.right_label]
-        bar_labels = ["Shared", f"{args.right_label}\nonly", f"{args.left_label}\nonly"]
-        values = [shared_groups, counts[1][1], counts[0][1]]
+        bar_labels = ["Shared", f"{labels[1]}\nonly", f"{labels[0]}\nonly"]
+        values = [counts[1][0], counts[1][1], counts[0][1]]
         fig, ax = plt.subplots(figsize=(8, 6))
         bars = ax.bar(
             bar_labels, values, color=["#4477AA", "#EE7733", "#228833"], width=0.55,
         )
         ax.bar_label(bars, labels=[f"{value:,}" for value in values], padding=3, fontsize=9)
-        ax.set_ylabel("CpG count (shared groups / graph-specific IDs)")
+        ax.set_ylabel("Unique graph CpG IDs")
         ax.yaxis.set_major_formatter(FuncFormatter(lambda value, _: f"{value / 1e6:g}M"))
         ax.set_title("CpG correspondence between pangenomes")
         ax.margins(y=0.2)
-        fig.text(
-            0.5, 0.02,
-            "Shared: connected groups of IDs linked by matching path occurrences.\n"
-            "Graph-only: IDs with no match on compared paths (candidate unique).\n"
-            "Not proof of graph-wide absence; uncompared-only and unexported IDs are excluded.",
-            ha="center", fontsize=8,
-        )
-        fig.tight_layout(rect=(0, 0.12, 1, 1))
+        fig.tight_layout()
         fig.savefig(args.out, dpi=200)
         plt.close(fig)
         with counts_file.open("w") as out:
@@ -211,8 +201,8 @@ def main():
             out.write("category\tlabel\tcount\tunit\n")
             for category, label, value, unit in zip(
                 ["shared", "right_only", "left_only"],
-                ["Shared", args.right_label, args.left_label], values,
-                ["connected_groups", "graph_cpg_ids", "graph_cpg_ids"],
+                [f"Shared ({labels[1]} IDs)", labels[1], labels[0]], values,
+                ["graph_cpg_ids", "graph_cpg_ids", "graph_cpg_ids"],
             ):
                 out.write(f"{category}\t{label}\t{value}\t{unit}\n")
         print(f"Wrote {args.out}, {counts_file}, and {plot_counts_file}")
